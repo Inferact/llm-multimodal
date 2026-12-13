@@ -137,10 +137,12 @@ pub struct MediaConnectorConfig {
     /// only the HTTP client's own timeout.
     pub video_fetch_timeout: Duration,
     /// Extra attempts for an http(s) fetch that failed with a timeout or a
-    /// connection error (the connect itself, or the transfer breaking
-    /// before the last byte); nothing else is retried: not a status the
-    /// origin answered, not a size refusal, not a URL the policy refuses,
-    /// not a decode failure. Each attempt gets the full fetch budget.
+    /// connection error (the connect itself, a connection that broke before
+    /// the origin's answer arrived, such as a reset of a kept-alive
+    /// connection, or the transfer breaking before the last byte); nothing
+    /// else is retried: not a status the origin answered, not a size
+    /// refusal, not a URL the policy refuses, not a decode failure. Each
+    /// attempt gets the full fetch budget.
     pub fetch_retries: u32,
     /// The backoff unit between a failed fetch and its retry: linear, the
     /// retry waits `fetch_retry_backoff` times the attempt's number.
@@ -1202,18 +1204,46 @@ async fn within_budget<T>(
 }
 
 /// Whether a failed fetch attempt is tried again: only a timeout or a
-/// connection-level failure (the connect itself, or the transfer breaking
-/// before the last byte) is retried. A status the origin answered, a size
-/// refusal, a URL or policy refusal and a decode failure all stand on the
+/// connection-level failure (the connect itself, a connection that broke
+/// before the origin's answer arrived, or the transfer breaking before the
+/// last byte) is retried. A status the origin answered, a size refusal, a
+/// URL or policy refusal and a decode failure of the media all stand on the
 /// first attempt.
 fn is_retryable(error: &MediaConnectorError) -> bool {
     match error {
         MediaConnectorError::Timeout { .. } => true,
-        MediaConnectorError::Http(error) => {
-            error.is_connect() || error.is_timeout() || error.is_body()
-        }
+        MediaConnectorError::Http(error) => is_connection_failure(error),
         _ => false,
     }
+}
+
+/// Whether the HTTP client's error is a failure of the connection and not an
+/// answer of the origin's: the `GET` got no status, and what failed is the
+/// connect, the exchange on a connection that was open, or the body's
+/// transfer. The fetch is a `GET`, so trying it again is safe whichever of
+/// these it was. As the client reports them:
+///
+/// - `is_connect`: the connection could not be made.
+/// - `is_request`: the request failed before a response head arrived. A
+///   connection the peer reset after it was open is one of these and is no
+///   connect error: a kept-alive connection the pool handed out, which the
+///   origin had already dropped, fails this way (`Connection reset by
+///   peer`).
+/// - `is_body` and `is_decode`: the body broke before its last byte.
+///   [`collect_http_body_with_limit`] reads the body with
+///   `Response::chunk`, which reports a failed read of the body as a decode
+///   error (`end of file before message length reached` for a body cut
+///   before its declared length), so `is_body` alone misses it. The body is
+///   only ever read as raw chunks, so nothing here decodes its content; in
+///   a build whose client decompresses responses a corrupt compressed body
+///   lands here too, and is as well fetched again.
+fn is_connection_failure(error: &reqwest::Error) -> bool {
+    error.status().is_none()
+        && (error.is_timeout()
+            || error.is_connect()
+            || error.is_request()
+            || error.is_body()
+            || error.is_decode())
 }
 
 #[cfg(test)]

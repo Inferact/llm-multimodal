@@ -68,6 +68,8 @@ sha2 = "0.11"
 # SMG workspace.
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The fetch retry tests' origin resets a connection (`SO_LINGER` of zero), which std cannot set.
+socket2 = "0.6"
 # The wire benchmark measures the process's CPU time.
 rustix = { version = "1", default-features = false, features = ["time"] }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
