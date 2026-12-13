@@ -1,14 +1,16 @@
 //! The fetch retries and the parallel-fetch limit of the media connector: a
-//! fetch that fails with a timeout or a connection error is retried up to
-//! `fetch_retries` times, each attempt under the full fetch budget; a status
-//! the origin answered is never retried; and at most
-//! `max_concurrent_fetches` fetches by URL run at once over every request a
-//! connector serves.
+//! fetch that fails with a timeout or a connection error (a connection reset
+//! before the origin's answer, or a body cut before its declared length,
+//! among them) is retried up to `fetch_retries` times, each attempt under
+//! the full fetch budget; a status the origin answered is never retried; and
+//! at most `max_concurrent_fetches` fetches by URL run at once over every
+//! request a connector serves.
 #![allow(clippy::expect_used, clippy::print_stderr)]
 
 use std::{
-    io::Write,
-    net::TcpListener,
+    error::Error,
+    io::{self, Read, Write},
+    net::{TcpListener, TcpStream},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -20,8 +22,9 @@ use std::{
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use llm_multimodal::{
     AsyncMultiModalTracker, FetchOutcome, FetchReport, ImageFetchConfig, MediaConnector,
-    MediaConnectorConfig, MediaContentPart, MediaSource, Modality,
+    MediaConnectorConfig, MediaConnectorError, MediaContentPart, MediaSource, Modality,
 };
+use socket2::SockRef;
 
 use crate::common;
 
@@ -178,6 +181,247 @@ async fn without_retries_the_first_timeout_fails() {
         "{message}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1, "no retry is configured");
+}
+
+/// How a scripted origin answers one request.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// The tiny PNG, the connection left open for the client's next request.
+    Png,
+    /// No answer: the connection is reset once the request is read.
+    Reset,
+    /// The head of the tiny PNG's answer and half its body, then the
+    /// connection closes, short of the length the head declared.
+    CutBody,
+}
+
+/// What a scripted origin saw: its requests, and the connections they came
+/// over.
+struct Seen {
+    requests: AtomicUsize,
+    connections: AtomicUsize,
+}
+
+/// Reads one request's head off `stream`; `false` when the client closed
+/// the connection instead of sending one.
+fn read_request(stream: &mut TcpStream) -> bool {
+    let mut head = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut buf).unwrap_or(0);
+        if read == 0 {
+            return false;
+        }
+        head.extend_from_slice(&buf[..read]);
+        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            return true;
+        }
+    }
+}
+
+/// An origin that answers its requests by `script`, in the order they
+/// arrive over all its connections, and the tiny PNG to every request past
+/// the script's end. A connection serves requests until an answer ends it
+/// or the client closes it.
+fn serve_scripted(script: &'static [Answer]) -> (String, Arc<Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    let seen = Arc::new(Seen {
+        requests: AtomicUsize::new(0),
+        connections: AtomicUsize::new(0),
+    });
+    let origin = Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let seen = Arc::clone(&origin);
+            seen.connections.fetch_add(1, Ordering::SeqCst);
+            thread::spawn(move || {
+                let png = tiny_png();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                    png.len()
+                );
+                while read_request(&mut stream) {
+                    let n = seen.requests.fetch_add(1, Ordering::SeqCst);
+                    match script.get(n).copied().unwrap_or(Answer::Png) {
+                        Answer::Png => {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&png);
+                            let _ = stream.flush();
+                        }
+                        Answer::Reset => {
+                            // A linger of zero makes the close a reset (RST)
+                            // where it would be an orderly end (FIN).
+                            SockRef::from(&stream)
+                                .set_linger(Some(Duration::ZERO))
+                                .expect("linger");
+                            return;
+                        }
+                        Answer::CutBody => {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&png[..png.len() / 2]);
+                            let _ = stream.flush();
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}/scripted.png"), seen)
+}
+
+/// A connector for the scripted origin with `fetch_retries` retries.
+fn connector_with_retries(fetch_retries: u32) -> MediaConnector {
+    connector(MediaConnectorConfig {
+        fetch_timeout: Duration::from_secs(5),
+        fetch_retries,
+        fetch_retry_backoff: Duration::from_millis(1),
+        ..MediaConnectorConfig::default()
+    })
+}
+
+/// The HTTP client's error under a failed fetch.
+fn http_error(error: &MediaConnectorError) -> &reqwest::Error {
+    match error {
+        MediaConnectorError::Http(http) => http,
+        other => panic!("not the HTTP client's error: {other}"),
+    }
+}
+
+/// Whether a reset of the connection is somewhere under `error`.
+fn is_connection_reset(error: &(dyn Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io| io.kind() == io::ErrorKind::ConnectionReset)
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+/// A connection the origin resets once it has the request is a connection
+/// error and no answer of the origin's: under `fetch_retries = 1` the fetch
+/// is tried again and succeeds.
+#[tokio::test]
+async fn a_connection_reset_before_the_answer_is_retried() {
+    let (url, seen) = serve_scripted(&[Answer::Reset]);
+    connector_with_retries(1)
+        .fetch_image(MediaSource::Url(url), ImageFetchConfig::default())
+        .await
+        .expect("the retry fetches the image");
+    assert_eq!(
+        seen.requests.load(Ordering::SeqCst),
+        2,
+        "a reset, then the retry"
+    );
+}
+
+/// Without retries the reset fails the fetch. The error is the one the
+/// retry rule has to read as a connection error: the connection was open,
+/// so the client does not report a connect error, and the origin answered
+/// no status.
+#[tokio::test]
+async fn without_retries_a_connection_reset_fails() {
+    let (url, seen) = serve_scripted(&[Answer::Reset]);
+    let error = connector_with_retries(0)
+        .fetch_image(MediaSource::Url(url), ImageFetchConfig::default())
+        .await
+        .expect_err("the reset fails the fetch");
+    let http = http_error(&error);
+    assert!(is_connection_reset(http), "{http:?}");
+    assert!(!http.is_connect() && http.status().is_none(), "{http:?}");
+    assert_eq!(
+        seen.requests.load(Ordering::SeqCst),
+        1,
+        "no retry is configured"
+    );
+}
+
+/// The reset that production sees: a kept-alive connection the client's
+/// pool hands out for the next fetch, which the origin resets. The retry
+/// runs on a connection of its own and succeeds.
+#[tokio::test]
+async fn a_reset_of_a_kept_alive_connection_is_retried_on_a_new_one() {
+    let (url, seen) = serve_scripted(&[Answer::Png, Answer::Reset]);
+    let connector = connector_with_retries(1);
+    connector
+        .fetch_image(MediaSource::Url(url.clone()), ImageFetchConfig::default())
+        .await
+        .expect("the first fetch");
+    // The client returns the connection to its pool in a task of its own;
+    // the next fetch is to find it there.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    connector
+        .fetch_image(MediaSource::Url(url), ImageFetchConfig::default())
+        .await
+        .expect("the retry fetches the image");
+    assert_eq!(
+        seen.requests.load(Ordering::SeqCst),
+        3,
+        "an answer, a reset, then the retry"
+    );
+    assert_eq!(
+        seen.connections.load(Ordering::SeqCst),
+        2,
+        "the reset request reused the first fetch's connection"
+    );
+}
+
+/// A body the origin cuts before the length it declared is a transfer that
+/// broke: under `fetch_retries = 1` the fetch is tried again and succeeds.
+#[tokio::test]
+async fn a_body_cut_before_its_declared_length_is_retried() {
+    let (url, seen) = serve_scripted(&[Answer::CutBody]);
+    connector_with_retries(1)
+        .fetch_image(MediaSource::Url(url), ImageFetchConfig::default())
+        .await
+        .expect("the retry fetches the image");
+    assert_eq!(
+        seen.requests.load(Ordering::SeqCst),
+        2,
+        "a cut body, then the retry"
+    );
+}
+
+/// Without retries the cut body fails the fetch, as the HTTP client's error
+/// with no status of the origin's: half an image is never decoded.
+#[tokio::test]
+async fn without_retries_a_cut_body_fails() {
+    let (url, seen) = serve_scripted(&[Answer::CutBody]);
+    let error = connector_with_retries(0)
+        .fetch_image(MediaSource::Url(url), ImageFetchConfig::default())
+        .await
+        .expect_err("the cut body fails the fetch");
+    let http = http_error(&error);
+    assert!(http.status().is_none(), "{http:?}");
+    assert_eq!(
+        seen.requests.load(Ordering::SeqCst),
+        1,
+        "no retry is configured"
+    );
+}
+
+/// A retry is spent on every connection error: an origin that resets every
+/// connection fails the fetch after `fetch_retries` more attempts.
+#[tokio::test]
+async fn a_connection_reset_is_retried_no_more_than_fetch_retries_times() {
+    let (url, seen) = serve_scripted(&[Answer::Reset, Answer::Reset, Answer::Reset]);
+    let error = connector_with_retries(2)
+        .fetch_image(MediaSource::Url(url), ImageFetchConfig::default())
+        .await
+        .expect_err("every attempt is reset");
+    assert!(is_connection_reset(http_error(&error)), "{error:?}");
+    assert_eq!(
+        seen.requests.load(Ordering::SeqCst),
+        3,
+        "the fetch and two retries"
+    );
 }
 
 /// `max_concurrent_fetches = 2` holds five image fetches to two requests in
